@@ -8,6 +8,7 @@ Usage:
 """
 
 import json
+import math
 import os
 import shutil
 import stat
@@ -29,6 +30,45 @@ def _unique_object(pairs: list) -> dict:
             raise _DuplicateKeyError(f"duplicate JSON key {key!a}")
         obj[key] = value
     return obj
+
+
+class _NonFiniteNumberError(ValueError):
+    """Keep values strict JSON parsers reject out of the recovery path."""
+
+
+def _reject_constant(name: str):
+    # Python's decoder accepts NaN/Infinity/-Infinity, which are not JSON;
+    # cosh's strict parser would refuse the file this script calls valid.
+    raise _NonFiniteNumberError(f"non-finite number {name!r} is not valid JSON")
+
+
+def _finite_float(text: str) -> float:
+    # A literal such as 1e999 is valid JSON text but overflows to infinity,
+    # which the writer would then emit as the invalid token `Infinity`.
+    value = float(text)
+    if not math.isfinite(value):
+        raise _NonFiniteNumberError(
+            f"number {text!r} is outside the finite range JSON can carry"
+        )
+    return value
+
+
+def _loads(text: str):
+    return json.loads(
+        text,
+        object_pairs_hook=_unique_object,
+        parse_constant=_reject_constant,
+        parse_float=_finite_float,
+    )
+
+
+def _load(handle):
+    return json.load(
+        handle,
+        object_pairs_hook=_unique_object,
+        parse_constant=_reject_constant,
+        parse_float=_finite_float,
+    )
 
 
 def _backup_privately(src_path, dst_path):
@@ -76,8 +116,8 @@ def merge(json_str, config_path):
         sys.exit(1)
 
     try:
-        new = json.loads(json_str, object_pairs_hook=_unique_object)
-    except (json.JSONDecodeError, _DuplicateKeyError) as e:
+        new = _loads(json_str)
+    except (json.JSONDecodeError, _DuplicateKeyError, _NonFiniteNumberError) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
         sys.exit(1)
     if not isinstance(new, dict):
@@ -100,8 +140,8 @@ def merge(json_str, config_path):
     if os.path.exists(config_path):
         try:
             with open(config_path, "r", encoding="utf-8-sig") as f:
-                existing = json.load(f, object_pairs_hook=_unique_object)
-        except _DuplicateKeyError as e:
+                existing = _load(f)
+        except (_DuplicateKeyError, _NonFiniteNumberError) as e:
             print(
                 f"ERROR: {e} in {config_path}; refusing to overwrite it",
                 file=sys.stderr,
@@ -187,7 +227,7 @@ def merge(json_str, config_path):
         )
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             fd = None
-            json.dump(existing, f, indent=2, ensure_ascii=False)
+            json.dump(existing, f, indent=2, ensure_ascii=False, allow_nan=False)
             f.write("\n")
             f.flush()
             if keep_mode != 0o600 and hasattr(os, "fchmod"):
@@ -197,7 +237,7 @@ def merge(json_str, config_path):
             os.chmod(staging, keep_mode)
         os.replace(staging, target)
         staging = None
-    except OSError as e:
+    except (OSError, ValueError) as e:
         print(f"ERROR: Cannot write {config_path}: {e}", file=sys.stderr)
         sys.exit(1)
     finally:
@@ -224,8 +264,9 @@ def check(config_path):
 
     try:
         with open(config_path, "r", encoding="utf-8-sig") as f:
-            data = json.load(f, object_pairs_hook=_unique_object)
-    except (UnicodeDecodeError, json.JSONDecodeError, _DuplicateKeyError) as e:
+            data = _load(f)
+    except (UnicodeDecodeError, json.JSONDecodeError, _DuplicateKeyError,
+            _NonFiniteNumberError) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
         sys.exit(1)
     except OSError as e:
